@@ -1,0 +1,9 @@
+dataset/
+person_detect.zip/
+darknet/
+/local_settings.json
+venv/
+__pycache__/
+*.py[cod]
+/lesson_result.jpg
+/yolov3_custom_final.weights
