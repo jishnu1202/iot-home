@@ -1,397 +1,347 @@
-from dataclasses import field
-from pathlib import Path
-import sys
+"""Desktop launcher for IoT Home."""
+
+import argparse
+from time import monotonic
+
 import cv2
-import numpy as np
-import serial
-import serial.tools.list_ports
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
+from PyQt5.QtCore import QIODevice, Qt, QTimer
 from PyQt5.QtGui import QImage, QPixmap
-from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QPushButton, QComboBox, QLineEdit, QMessageBox
-import json
-import requests
-from websocket import WebSocket
-import threading
-import time
-import telegram
+from PyQt5.QtSerialPort import QSerialPort, QSerialPortInfo
+from PyQt5.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QLineEdit,
+                             QListWidget, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
-with Path(__file__).with_name("local_settings.json").open(encoding="utf-8") as settings_file:
-    settings = json.load(settings_file)
+import demo
+from camera import Camera
+from cloud import Cloud
+from presence import Presence, STALE_SECONDS, advance
+from settings import Settings, camera_url, load_settings
+from telemetry import Telemetry
 
-bot = telegram.Bot(token=settings["telegram_bot_token"])
-api_url = settings["api_url"]
-
-global field7
-
-
-class StreamThread(QThread):
-    frame_ready = pyqtSignal(np.ndarray)
-
-    def __init__(self, ws):
-        super(StreamThread, self).__init__()
-        self.ws = ws
-
-    def run(self):
-        try:
-            while True:
-                result = self.ws.recv()
-                imgnp = np.array(bytearray(result), dtype=np.uint8)
-                frame_t = cv2.imdecode(imgnp, -1)
-                frame = cv2.resize(frame_t, (640, 480))  # Adjust the size as needed
-                self.frame_ready.emit(frame)
-        
-        except Exception as e:
-            print("WebSocket error:", e)
-
-    
 
 class ESPInterface(QWidget):
-    def __init__(self):
-        super(ESPInterface, self).__init__()
-        self.count=0
-        self.serial_ports = QComboBox()
-        self.refresh_ports()
-
-        self.connect_button = QPushButton("Connect")
-        self.connect_button.clicked.connect(self.connect_serial)
-
-        self.serial_status_label = QLabel("Serial Status: Not Connected")
-        self.flag=False
-        self.ip_label = QLabel("IP Address of ESP32CAM: ")
-        self.ip_address_entry = QLineEdit()
-        self.ip_address_entry.setPlaceholderText("Enter ESP32CAM IP Address")
-        self.ip_address_entry.textChanged.connect(self.validate_ip)
-
-        self.start_stream_button = QPushButton("Start Streaming")
-        self.start_stream_button.clicked.connect(self.start_streaming)
-        self.start_stream_button.setEnabled(False)
-
-        self.stop_stream_button = QPushButton("Stop Streaming")
-        self.stop_stream_button.clicked.connect(self.stop_streaming)
-        self.stop_stream_button.setEnabled(False)
-
-        self.video_frame = QLabel()
-        self.video_frame.setAlignment(Qt.AlignCenter)
-        self.placeholder_image = np.ones((480, 640, 3), dtype=np.uint8) * 255
-        self.show_placeholder_image()
-
-        self.layout = QVBoxLayout()
-        self.layout.addWidget(self.serial_ports)
-        self.layout.addWidget(self.connect_button)
-        self.layout.addWidget(self.serial_status_label)
-        self.layout.addWidget(self.ip_label)
-        self.layout.addWidget(self.ip_address_entry)
-        self.layout.addWidget(self.start_stream_button)
-        self.layout.addWidget(self.stop_stream_button)
-        self.layout.addWidget(self.video_frame)
-        self.setLayout(self.layout)
-
-        self.serial = None
-        self.streaming = False
+    def __init__(self, settings, *, replay=False, preview=False):
+        super().__init__()
+        self.settings = settings
+        self.replay = replay
+        self.preview = preview
+        self.camera = self.port = self.cloud = None
+        self.closing = False
+        self.state = Presence()
+        self.source = Telemetry()
+        self.last_alert = float("-inf")
+        self.last_frame = None
+        self.step = 0
+        self.upload = "Waiting" if settings.write_key else "Off"
+        self.setWindowTitle("IoT Home")
+        self._layout()
 
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.update_frame)
+        if replay:
+            self.timer.timeout.connect(self._tick)
+            self.start()
+        else:
+            if not preview and (settings.token or settings.write_key):
+                self.cloud = Cloud(settings, self)
+                self.cloud.alert_status.connect(lambda result: self.log(f"Telegram · {result}"))
+                self.cloud.upload_status.connect(self._uploaded)
+            self.timer.timeout.connect(self._tick)
+            self.timer.start(200)
+            self._tick()
 
+    def _layout(self):
+        self.setStyleSheet("""
+            QWidget { background: #f4f7f9; color: #23374b; font-size: 13px; }
+            QLineEdit, QComboBox, QListWidget {
+                background: white; border: 1px solid #cdd9e1; border-radius: 5px; padding: 4px;
+            }
+            QListWidget::item { padding: 2px 5px; }
+            QPushButton {
+                background: #11685e; color: white; font-weight: bold;
+                border-radius: 5px; padding: 7px 14px;
+            }
+            QPushButton:hover { background: #084a43; }
+            QPushButton:disabled { background: #dde5ea; color: #627583; }
+        """)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        layout.setContentsMargins(16, 12, 16, 12)
+        mode = ("Demo · outputs disabled" if self.replay else
+                "Camera preview · outputs disabled" if self.preview else "Monitor · serial read-only")
+        title = QLabel(f"IoT Home     /     {mode}")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; color: #17665e")
+        controls = QHBoxLayout()
+        if self.replay:
+            controls.addWidget(title, 1)
+        else:
+            layout.addWidget(title)
+        layout.addLayout(controls)
+        self.address = QLineEdit(self.settings.camera)
+        self.address.setAccessibleName("Camera WebSocket address")
+        self.address.setVisible(not self.replay)
+        controls.addWidget(self.address)
+        self.start_button = QPushButton("Replay" if self.replay else "Start camera")
+        self.start_button.clicked.connect(self.start)
+        self.stop_button = QPushButton("Stop")
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop)
+        controls.addWidget(self.start_button)
+        controls.addWidget(self.stop_button)
+        if not self.replay and not self.preview:
+            row = QHBoxLayout()
+            layout.addLayout(row)
+            self.ports = QComboBox()
+            self.refresh = QPushButton("Refresh ports")
+            self.refresh.clicked.connect(self.refresh_ports)
+            self.serial_button = QPushButton("Connect serial")
+            self.serial_button.clicked.connect(self.toggle_serial)
+            for widget in (self.ports, self.refresh, self.serial_button):
+                row.addWidget(widget)
+            self.refresh_ports()
+        self.status = QLabel("Stopped")
+        self.status.setWordWrap(True)
+        self.video = QLabel("Waiting for camera")
+        self.video.setMinimumSize(320, 180)
+        self.video.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.video.setAlignment(Qt.AlignCenter)
+        self.video.setStyleSheet("background: #192430; color: #e6f1fb; font-size: 16px")
+        self.summary = QLabel()
+        self.summary.setStyleSheet("font-weight: bold; color: #17665e")
+        self.sensors = QLabel()
+        self.sensors.setWordWrap(True)
+        self.sensors.setVisible(not self.preview)
+        self.history = QListWidget()
+        self.history.setFixedHeight(86)
+        for widget in (self.status, self.video, self.summary, self.sensors, self.history):
+            layout.addWidget(widget, int(widget is self.video))
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(672, screen.width() - 40), min(815 if not self.replay else 758, screen.height() - 60))
+        if not self.replay and not self.preview:
+            notifications = "Photos" if self.settings.photos else "Text" if self.settings.token else "Off"
+            self.log(f"Telegram · {notifications}    /    ThingSpeak · {self.upload}")
 
-        labelsPath = "obj.names"
-        self.LABELS = open(labelsPath).read().strip().split("\n")
-
-        np.random.seed(42)
-        self.COLORS = np.random.randint(0, 255, size=(len(self.LABELS), 3), dtype="uint8")
-
-        self.thresholdval = 0.3
-        self.confidenceval = 0.5
-
-        weightsPath = "yolov3_custom_final.weights"
-        configPath = "yolov3_custom.cfg"
-
-        print("[INFO] loading YOLO from disk...")
-        self.net = cv2.dnn.readNetFromDarknet(configPath, weightsPath)
-        self.ln = self.net.getLayerNames()
-        self.ln = [self.ln[i - 1] for i in self.net.getUnconnectedOutLayers()]
-
-        self.ws = None
-        self.stream_thread = None
-        self.frame = None
-        self.avg_boxes = []
-        self.avg_confidences = []
-        self.no_person_counter = 0  # Counter for consecutive frames without a person
-
+    def log(self, text):
+        if self.history.count() >= 60:
+            self.history.takeItem(0)
+        self.history.addItem(text)
+        self.history.scrollToBottom()
 
     def refresh_ports(self):
-        self.serial_ports.clear()
-        ports = [port.device for port in serial.tools.list_ports.comports()]
-        self.serial_ports.addItems(ports)
+        self.ports.clear()
+        self.ports.addItems([p.portName() for p in QSerialPortInfo.availablePorts()])
+        self.serial_button.setEnabled(self.ports.count() > 0)
 
-    def connect_serial(self):
-        port_name = self.serial_ports.currentText()
-        try:
-            if self.serial is not None and self.serial.isOpen():
-                self.serial.close()
-            self.serial = serial.Serial(port_name, 115200)
-            self.serial_status_label.setText(f"Serial Status: Connected to {port_name}")
-            self.ip_label.setText(f"IP Address of ESP32CAM: {self.get_ip_from_esp32cam()}")
-            self.start_stream_button.setEnabled(True)
-        except Exception as e:
-            self.serial_status_label.setText(f"Serial Status: Error - {str(e)}")
-            self.start_stream_button.setEnabled(False)
-            self.stop_stream_button.setEnabled(False)
+    def toggle_serial(self):
+        if self.port:
+            self.disconnect_serial()
+            return
+        port = QSerialPort(self)
+        port.setPortName(self.ports.currentText())
+        port.setBaudRate(115200)
+        port.setReadBufferSize(16384)
+        if not port.open(QIODevice.ReadOnly):
+            self.log("Port unavailable. Check the connection and close other serial monitors.")
+            port.deleteLater()
+            return
+        self.port = port
+        port.readyRead.connect(self._read)
+        port.errorOccurred.connect(self._serial_error)
+        self.ports.setEnabled(False)
+        self.refresh.setEnabled(False)
+        self.serial_button.setText("Disconnect serial")
+        self.log(f"Reading {port.portName()} at 115200 baud")
+        if self.cloud:
+            self.cloud.monitor(self.source)
 
-    def get_ip_from_esp32cam(self):
-        # Add logic to retrieve the IP from ESP32CAM
-        return "192.168.1.1"
+    def _read(self):
+        if self.port:
+            self.source.feed(bytes(self.port.readAll()), monotonic())
 
-    def validate_ip(self):
-        ip_address = self.ip_address_entry.text().strip()
-        valid_ip = self.is_valid_ip(ip_address)
-        self.start_stream_button.setEnabled(valid_ip)
+    def _serial_error(self, error):
+        if self.port and error != QSerialPort.NoError:
+            self.log("Serial connection lost. Refresh ports to reconnect.")
+            self.disconnect_serial()
 
-    def is_valid_ip(self, ip):
-        # Add validation logic for IP address
-        # You may use a regular expression or any other method to validate the entered IP
-        return True  # Placeholder; replace with actual validation logic
+    def disconnect_serial(self):
+        port, self.port = self.port, None
+        if port:
+            port.close()
+            port.deleteLater()
+            self.source = Telemetry()
+            self.ports.setEnabled(True)
+            self.refresh.setEnabled(True)
+            self.serial_button.setText("Connect serial")
+            if self.cloud:
+                self.cloud.monitor(None)
 
-    def start_streaming(self):
-        if self.serial is not None and self.serial.isOpen():
+    def _uploaded(self, result):
+        self.upload = result
+        self.log(f"ThingSpeak · {result}")
+
+    def start(self):
+        if self.replay:
+            self.history.clear()
+            self.step = 0
+            self.source = Telemetry()
+            self.source.feed(demo.READING, 0)
+            self.state = Presence(session=self.state.session + 1)
+            self.last_alert = float("-inf")
+            self.timer.start(500)
+            self._tick()
+        else:
             try:
-                self.ws = WebSocket()
-                self.ws.connect("ws://esp32.local")
-                print("Connected to WebSocket server")
-                self.timer.start(30)
-                self.start_stream_button.setEnabled(False)
-                self.stop_stream_button.setEnabled(True)
-                self.streaming = True
+                address = camera_url(self.address.text())
+            except ValueError as exc:
+                self.status.setText(str(exc))
+                return
+            self.camera = Camera(self.settings.model_dir, self.preview, self,
+                                 session=self.state.session)
+            self.camera.status.connect(self.status.setText)
+            self.camera.frame.connect(self._frame)
+            self.camera.reset.connect(self._reset)
+            self.camera.finished.connect(self._finished)
+            self.camera.start(address)
+        self.address.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self.stop_button.setEnabled(True)
 
-                self.stream_thread = StreamThread(self.ws)
-                self.stream_thread.frame_ready.connect(self.set_frame)
-                self.stream_thread.start()
-            except Exception as e:
-                print("WebSocket connection error:", e)
-                self.show_error_message("Unable to connect to ESP32CAM. Check the IP address and try again.")
+    def _reset(self, session):
+        self.state = self.state.reset(session)
+        self.last_frame = None
+        self.video.setText("No current image")
 
-    def stop_streaming(self):
-        if self.streaming:
+    def stop(self):
+        self.stop_button.setEnabled(False)
+        if self.replay:
             self.timer.stop()
-            self.start_stream_button.setEnabled(True)
-            self.stop_stream_button.setEnabled(False)
-            self.streaming = False
+            self._reset(self.state.session + 1)
+            self.summary.clear()
+            self.status.setText("Stopped")
+            self.start_button.setEnabled(True)
+        elif self.camera:
+            self.camera.stop()
 
-            # Set the frame to a white image
-            self.frame = np.ones((480, 640, 3), dtype=np.uint8) * 255
-            self.display_frame(self.frame)
+    def _finished(self):
+        self.camera.deleteLater()
+        self.camera = None
+        self.address.setEnabled(True)
+        self.start_button.setEnabled(True)
+        self.stop_button.setEnabled(False)
+        if self.closing:
+            self.close()
 
-            if self.ws is not None:
-                self.ws.close()
+    def _frame(self, observation, image):
+        now = observation.received if self.replay else monotonic()
+        if not self.preview:
+            previous = self.state
+            self.state = advance(previous, now, observation)
+            if self.state.sequence != observation.sequence or self.state.session != observation.session:
+                return
+            if self.state.visit != previous.visit:
+                self._visit(now, image)
+            elif self.state.status == "Absent" and previous.status != "Absent":
+                self.log("Absent · confirmed empty for 3 seconds · no device write")
+        self.last_frame = observation.received
+        height, width = image.shape[:2]
+        view = QImage(image.data, width, height, image.strides[0], QImage.Format_BGR888)
+        self.video.setPixmap(QPixmap.fromImage(view).scaled(
+            self.video.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
-            if self.stream_thread is not None:
-                self.stream_thread.quit()
-                self.stream_thread.wait()
+    def _visit(self, now, image):
+        self.log(f"Visit {self.state.visit} · two positive frames · no device write")
+        if self.source.get("security", now) is not True:
+            self.log("Alert suppressed · armed state unconfirmed or off")
+        elif now - self.last_alert < 10:
+            self.log("Alert suppressed · 10 second cooldown")
+        elif self.replay:
+            self.last_alert = now
+            self.log("Would alert · simulated timeout" if self.state.visit > 1 else "Would alert · simulated success")
+        elif self.settings.token:
+            photo = None
+            if self.settings.photos:
+                try:
+                    ok, buffer = cv2.imencode(".jpg", image)
+                except cv2.error:
+                    ok = False
+                if not ok:
+                    self.log("Cannot encode photo · alert skipped")
+                    return
+                photo = buffer.tobytes()
+            if self.cloud.notify_visit(photo):
+                self.last_alert = now
+                self.log("Telegram · sending")
+            else:
+                self.log("Telegram · previous alert pending")
 
-    def update_frame(self):
-        try:
-            if self.frame is not None:
-                # Perform object detection on the frame
-                boxes, confidences, classIDs = self.perform_object_detection(self.frame)
+    def _tick(self):
+        now = self.step / 2 if self.replay else monotonic()
+        if self.replay:
+            observation, image = demo.sample(self.step, self.state.session)
+            self.status.setText("Replaying camera" if observation else "Simulated camera freeze")
+            if observation:
+                self._frame(observation, image)
+            if self.step == demo.END:
+                self.timer.stop()
+                self.status.setText("Replay complete")
+                self.start_button.setEnabled(True)
+                self.stop_button.setEnabled(False)
+            self.step += 1
 
-                if len(boxes) == 0:
-                    # If no person is detected, increment the counter
-                    self.no_person_counter += 1
-                else:
-                    # Reset the counter if a person is detected
-                    self.no_person_counter = 0
+        self.state = advance(self.state, now)
+        age = None if self.last_frame is None else now - self.last_frame
+        if age is not None and age >= STALE_SECONDS:
+            self.video.setText("Monitoring unavailable · no fresh frame")
+            if not self.replay:
+                self.status.setText("Waiting for fresh camera data")
+            self.log("Frame expired · previous evidence cleared")
+            self.last_frame = age = None
+        age_label = "No fresh frame" if age is None else f"Frame age {age:.1f}s"
+        if self.camera:
+            age_label += f"    /    Skipped {self.camera.skipped}    /    Invalid {self.camera.invalid}"
+        if self.preview:
+            self.summary.setText(age_label)
+            return
+        mode = {True: "Armed", False: "Disarmed", None: "Unknown"}[self.source.get("security", now)]
+        self.summary.setText(f"Presence · {self.state.status}    /    Security · {mode}    /    {age_label}")
+        source = "Replay" if self.replay else self.port.portName() if self.port else "Serial offline"
+        sensor = f"{source}    /    Valid samples {self.source.samples}    /    Invalid {self.source.invalid}"
+        if self.source.samples:
+            fields = self.source.fields(now)
+            sensor += f"    /    Temperature {fields.get('field6', '—')}    /    Humidity {fields.get('field5', '—')}"
+        if self.settings.write_key:
+            last = self.cloud.last_success
+            stamp = "never" if last is None else f"{int(now - last)}s ago"
+            sensor += f"\nThingSpeak · {self.upload}    /    Last confirmed {stamp}    /    Coalesced {self.cloud.skipped}"
+        self.sensors.setText(sensor)
 
-                # Check if the counter has reached 5 (indicating 5 consecutive frames without a person)
-                if self.no_person_counter >= 5:
-                    # Send signal 4 to the serial port
-                    self.flag=False
-                    self.send_signal_to_serial(4)
-                    print("No person detected for 5 consecutive frames. Sending signal 4 to serial port.")
-
-                # Store the results of each frame
-                self.avg_boxes.extend(boxes)
-                self.avg_confidences.extend(confidences)
-
-                # If we have collected results for 10 frames
-                if len(self.avg_boxes) >= 5:
-                    # Convert lists to numpy arrays
-                    avg_boxes_np = np.array(self.avg_boxes)
-                    avg_confidences_np = np.array(self.avg_confidences)
-
-                    # Reshape arrays for averaging
-                    avg_boxes_np = avg_boxes_np.reshape(-1, 4)
-                    avg_confidences_np = avg_confidences_np.reshape(-1)
-
-                    # Average the results
-                    avg_confidence = np.mean(avg_confidences_np)
-
-                    # Check if a person is detected based on average confidence
-                    person_detected = avg_confidence > self.confidenceval
-                    print(avg_confidence)
-                    # Send appropriate signal to serial port
-                    if person_detected:
-                        if field7==True and self.flag==False :
-                            self.send_signal_to_serial(4)
-                            image_path = f'img{self.count}.jpg'
-                            cv2.imwrite(image_path, self.frame) 
-                            try:
-                                with open(image_path, 'rb') as image_file:
-                                    bot.sendPhoto(chat_id=settings["telegram_chat_id"], photo=image_file)
-                                    self.flag=True
-                            except Exception as e:
-                                    print("Error sending photo via Telegram:", e)
-
-                        else:
-                            self.send_signal_to_serial(1)
-
-                    # Reset the averages
-                    self.avg_boxes = []
-                    self.avg_confidences = []
-
-                # Draw boxes on the frame
-                self.draw_boxes(self.frame, boxes, confidences, classIDs)
-
-                # Display the frame
-                self.display_frame(self.frame)
-
-        except Exception as e:
-            print("Update frame error:", e)
-    
-    def send_signal_to_serial(self, signal):
-        try:
-            if self.serial is not None and self.serial.isOpen():
-                self.serial.write((str(signal) + '\n').encode())
-                print(f"Sent signal to serial port: {signal}")
-        except Exception as e:
-            print("Error sending signal to serial port:", e)
-
-    def set_frame(self, frame):
-        self.frame = frame
-
-    def perform_object_detection(self, frame):
-        (H, W) = frame.shape[:2]
-
-        blob = cv2.dnn.blobFromImage(frame, 1 / 255.0, (416, 416), swapRB=True, crop=False)
-        self.net.setInput(blob)
-        layerOutputs = self.net.forward(self.ln)
-
-        boxes = []
-        confidences = []
-        classIDs = []
-
-        for output in layerOutputs:
-            for detection in output:
-                scores = detection[5:]
-                classID = np.argmax(scores)
-                confidence = scores[classID]
-
-                if confidence > self.confidenceval:
-                    box = detection[0:4] * np.array([W, H, W, H])
-                    (centerX, centerY, width, height) = box.astype("int")
-
-                    x = int(centerX - (width / 2))
-                    y = int(centerY - (height / 2))
-
-                    boxes.append([x, y, int(width), int(height)])
-                    confidences.append(float(confidence))
-                    classIDs.append(classID)
-
-        idxs = cv2.dnn.NMSBoxes(boxes, confidences, self.confidenceval, self.thresholdval)
-
-        if len(idxs) > 0:
-            for i in idxs.flatten():
-                (x, y) = (boxes[i][0], boxes[i][1])
-                (w, h) = (boxes[i][2], boxes[i][3])
-
-                color = [int(c) for c in self.COLORS[classIDs[i]]]
-                cv2.rectangle(frame, (x, y), (x + w, y + h), color, 2)
-                text = "{}: {:.4f}".format(self.LABELS[classIDs[i]], confidences[i])
-
-                cv2.putText(frame, text, (x, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-        return boxes, confidences, classIDs
-
-    def draw_boxes(self, frame, boxes, confidences, classIDs):
-        # Drawing boxes already handled in perform_object_detection
-        pass
-
-    def display_frame(self, frame):
-        image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        height, width, channel = image.shape
-        bytes_per_line = 3 * width
-        q_image = QImage(image.data, width, height, bytes_per_line, QImage.Format_RGB888)
-        self.video_frame.setPixmap(QPixmap.fromImage(q_image))
-
-    def show_placeholder_image(self):
-        placeholder_q_image = QImage(self.placeholder_image.data, 640, 480, 1920, QImage.Format_RGB888)
-        self.video_frame.setPixmap(QPixmap.fromImage(placeholder_q_image))
-
-    def show_error_message(self, message):
-        error_dialog = QMessageBox(self)
-        error_dialog.setIcon(QMessageBox.Warning)
-        error_dialog.setWindowTitle("Error")
-        error_dialog.setText(message)
-        error_dialog.exec_()
+    def closeEvent(self, event):
+        self.closing = True
+        self.timer.stop()
+        self.disconnect_serial()
+        if self.cloud:
+            self.cloud.close()
+        if self.camera:
+            event.ignore()
+            self.setEnabled(False)
+            self.stop()
+        else:
+            event.accept()
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="IoT Home person monitor")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--demo", action="store_true", help="Replay synthetic visits offline")
+    modes.add_argument("--preview", action="store_true", help="Camera only, without inference or outputs")
+    args = parser.parse_args(argv)
+    try:
+        settings = Settings() if args.demo or args.preview else load_settings()
+    except ValueError as exc:
+        parser.error(f"{exc} Run with --demo for offline replay.")
+    app = QApplication([])
+    window = ESPInterface(settings, replay=args.demo, preview=args.preview)
+    window.show()
+    return app.exec_()
 
-    def read_serial():
-        global field7
-        field7=False
-        try:
-            field1 = field2 = field3 = field4 = field5 = field6 = "0"
-            global api_url
-            while True:
-                if main_window.serial is not None and main_window.serial.isOpen():
-                    while main_window.serial.in_waiting:
-                        try:
-                            data = main_window.serial.readline().decode('utf-8').strip()
-                            print("Received data:", data)
-                            json_data = json.loads(data)
-                            field1 = str(json_data.get('Energy1', field1))
-                            field2 = str(json_data.get('Energy2', field2))
-                            field3 = str(json_data.get('Energy3', field3))
-                            field4 = str(json_data.get('EnergyFan', field4))
-                            field5 = str(json_data.get('humidity', field5))
-                            field6 = str(json_data.get("temperature", field6))
-                            field7 = json_data.get('security',field7)
-                            print(field1,field2,field3,field4,field5,field6,field7)
-                            api_url = api_url+"&field1="+field1+"&field2="+field2+"&field3="+field3+"&field4="+field4+"&field5="+field5+"&field6="+field6
-                        except json.JSONDecodeError as e:
-                            print("Error decoding JSON:", e)
-                            pass
-        except:
-            pass
-        
-
-
-class TaskScheduler:
-    def __init__(self):
-        self.last_execution_time = time.time()
-        self.timer = threading.Timer(20, self.data_upload)
-        self.timer.start()
-
-    def data_upload(self):
-        current_time = time.time()
-        if current_time - self.last_execution_time >= 10:
-            try:
-                response = requests.get(api_url)
-                if response.status_code == 200:
-                    print("Data sent to ThingSpeak successfully.")
-                else:
-                    print(f"Failed to send data to ThingSpeak. Status code: {response.status_code}")
-            except Exception as e:
-                print("Error sending data to ThingSpeak:", e)
-            self.last_execution_time = current_time
-
-        # Restart the timer
-        self.timer = threading.Timer(20, self.data_upload)
-        self.timer.start()
 
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    main_window = ESPInterface()
-    main_window.show()
-    thread = threading.Thread(target=ESPInterface.read_serial)
-    thread.start()
-    scheduler = TaskScheduler()
-    sys.exit(app.exec_())
+    raise SystemExit(main())

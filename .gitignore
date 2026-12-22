@@ -6,4 +6,7 @@ venv/
 __pycache__/
 *.py[cod]
 /lesson_result.jpg
+/img*.jpg
+/captures/
+.venv/
 /yolov3_custom_final.weights

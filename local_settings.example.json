@@ -1,0 +1,10 @@
+{
+  "camera_url": "ws://esp32.local",
+  "model_dir": ".",
+  "telegram_enabled": false,
+  "telegram_photos": false,
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+  "thingspeak_enabled": false,
+  "thingspeak_write_key": ""
+}

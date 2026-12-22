@@ -1,17 +1,39 @@
-import telegram
-import cv2
-import json
+"""Explicit photo delivery test. Importing this module performs no I/O."""
+
+import argparse
 from pathlib import Path
 
-with Path(__file__).with_name("local_settings.json").open(encoding="utf-8") as settings_file:
-    settings = json.load(settings_file)
-count=5
-bot = telegram.Bot(token=settings["telegram_bot_token"])
-image_path = f'img{count}.jpg'
-#bot.sendMessage(chat_id=settings["telegram_chat_id"], text='Hello, World!')
+from PyQt5.QtCore import QCoreApplication
 
-try:
-    bot.sendPhoto(chat_id=settings["telegram_chat_id"], photo=open('img1.jpg', 'rb'))
-except Exception as e:
-    print("Error sending photo via Telegram:", e)
-                    
+from cloud import Cloud
+from settings import load_settings
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Send a selected JPEG to your configured chat.")
+    parser.add_argument("--send-photo", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        settings = load_settings()
+        if not settings.token or not settings.photos:
+            parser.error("Enable both telegram_enabled and telegram_photos first.")
+        photo = args.send_photo.read_bytes()
+        if not photo.startswith(b"\xff\xd8"):
+            parser.error("Choose a JPEG file.")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    app = QCoreApplication([])
+    client = Cloud(settings)
+
+    def done(result):
+        print(result)
+        app.exit(0 if result == "Confirmed" else 1)
+
+    client.alert_status.connect(done)
+    client.notify_visit(photo)
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
