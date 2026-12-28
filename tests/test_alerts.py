@@ -20,6 +20,31 @@ class Delivery(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_expired_image_is_hidden_without_splitting_a_slow_visit(self):
+        with patch("detect.QSerialPortInfo.availablePorts", return_value=[]), \
+                patch("detect.monotonic", return_value=0) as clock, \
+                patch("cloud.Cloud.notify_visit", return_value=True) as notify:
+            window = ESPInterface(Settings(token="123:fake", chat="fake"))
+            self.addCleanup(window.close)
+            window.source.feed(b'{"security":true}\n', 0)
+            image = np.zeros((48, 64, 3), dtype=np.uint8)
+            for i in range(12):
+                clock.return_value = i * 1.1 + 1.1
+                window._frame(Observation(0, i, i * 1.1, 1), image)
+                window._tick()
+                if i:
+                    self.assertIn("Present", window.summary.text())
+                clock.return_value = i * 1.1 + 2.05
+                window._tick()
+                self.assertIsNone(window.last_frame)
+                self.assertIn("Unknown", window.summary.text())
+            self.assertEqual(window.state.visit, 1)
+            notify.assert_called_once()
+            clock.return_value += 2
+            window._tick()
+            self.assertEqual(window.state.status, "Unknown")
+            self.assertFalse(window.state.recent)
+
     def test_notification_status_never_changes_visit_or_writes_a_file(self):
         states = []
         for token, status in [("", None), ("123:fake", 200), ("123:fake", None)]:

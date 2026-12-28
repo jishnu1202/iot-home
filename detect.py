@@ -286,13 +286,15 @@ class ESPInterface(QWidget):
                 self.stop_button.setEnabled(False)
             self.step += 1
 
-        self.state = advance(self.state, now)
+        previous = self.state
+        self.state = advance(previous, now)
+        if previous.result_at is not None and self.state.result_at is None:
+            self.log("Detection results expired · previous evidence cleared")
         age = None if self.last_frame is None else now - self.last_frame
         if age is not None and age >= STALE_SECONDS:
             self.video.setText("Monitoring unavailable · no fresh frame")
             if not self.replay:
-                self.status.setText("Waiting for fresh camera data")
-            self.log("Frame expired · previous evidence cleared")
+                self.status.setText("Waiting for a fresh frame" if self.preview else "Waiting for a fresh detection result")
             self.last_frame = age = None
         age_label = "No fresh frame" if age is None else f"Frame age {age:.1f}s"
         if self.camera:
@@ -301,7 +303,8 @@ class ESPInterface(QWidget):
             self.summary.setText(age_label)
             return
         mode = {True: "Armed", False: "Disarmed", None: "Unknown"}[self.source.get("security", now)]
-        self.summary.setText(f"Presence · {self.state.status}    /    Security · {mode}    /    {age_label}")
+        presence = self.state.status if age is not None else "Unknown"
+        self.summary.setText(f"Presence · {presence}    /    Security · {mode}    /    {age_label}")
         source = "Replay" if self.replay else self.port.portName() if self.port else "Serial offline"
         sensor = f"{source}    /    Valid samples {self.source.samples}    /    Invalid {self.source.invalid}"
         if self.source.samples:
