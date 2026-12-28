@@ -95,3 +95,23 @@ class LocalCamera(unittest.TestCase):
         wait_until(lambda: not camera.busy)
         self.assertIsNone(camera.latest)
         peer.close()
+
+    def test_slow_processing_does_not_trigger_reconnect(self):
+        peer = self.connect_camera()
+        camera = self.window.camera
+        # Hold the worker busy while messages arrive, then finish an expired job.
+        camera.busy = True
+        with patch.object(camera.watch, "start", wraps=camera.watch.start) as restart:
+            peer.sendBinaryMessage(self.jpeg)
+            wait_until(lambda: camera.latest is not None)
+            restart.assert_called_once()
+            camera._result((camera.session, 0, monotonic() - 2.1), None, 1, "")
+            self.assertIn("delayed", self.window.status.text())
+            self.assertIsNone(self.window.last_frame)
+            wait_until(lambda: self.window.last_frame is not None)
+            self.assertEqual(self.window.status.text(), "Live")
+            restart.assert_called_once()
+        # Silence still triggers recovery, even if the socket stays open.
+        camera.watch.start(50)
+        wait_until(camera.retry.isActive)
+        self.assertIsNone(self.window.last_frame)

@@ -33,7 +33,8 @@ The remaining examples assume an activated environment. You can substitute the f
 ### How visits are counted
 
 - Each received image contributes at most one observation. The screen and presence logic use the same boxes after non-maximum suppression. The inference worker keeps only the newest waiting frame.
-- Two positive observations in the last three within two seconds confirm a visit. At least three consecutive negatives spanning three seconds confirm absence. A two-second gap without fresh results returns monitoring to Unknown. Reconnecting starts with no previous evidence.
+- Two positive observations in the last three within two seconds confirm a visit. At least three consecutive negatives spanning three seconds confirm absence. Both rules use the times the images arrived.
+- Images expire two seconds after arrival. The display clears and shows Unknown until a fresh result arrives. Slow processing can briefly clear the image during a single visit. The app discards visit evidence when two seconds pass without an accepted result, when consecutive accepted images arrived at least two seconds apart, or when the camera reconnects.
 - An alert requires a new visit and a fresh armed reading at confirmation. Arming mid-visit does not generate an alert. A newly confirmed visit after a reconnect can alert again after the 10-second cooldown. A pending alert suppresses further sends. Timeouts remain unconfirmed and never trigger automatic resends. Explicit Telegram rate limits can retry within 30 seconds.
 - These are initial thresholds. Validate them on representative footage. The host can prevent reuse of a received frame. Detecting a camera that repeatedly transmits the same stale image requires firmware capture IDs or timestamps.
 
@@ -64,6 +65,7 @@ For a deliberate manual photo test, `python data_work.py --send-photo example.jp
 ## Troubleshooting and tests
 
 - **Camera unavailable** — confirm the WebSocket path, port and binary image format in preview. A failed connection retries automatically. Stop cancels retries.
+- **Processing delayed** — the image was already two seconds old when processing finished. It cannot count toward a visit. Try preview to check the feed without detection. The camera retries after five seconds without incoming binary image data, even if the socket remains open.
 - **Missing model or LFS pointer** — supply the full weights file. Verify all three assets are in the same directory. Preview and demo remain available.
 - **Security Unknown** — check the serial connection, framing, field type and the age of the last security reading.
 - **Alert or upload unconfirmed** — check connectivity and the remote service before manually resending. The event history omits credentials and raw server messages.

@@ -35,6 +35,7 @@ class Camera(QObject):
         self.busy = False
         self.latest = None
         self.watch = QTimer(self)
+        self.watch.setInterval(5000)
         self.watch.setSingleShot(True)
         self.watch.timeout.connect(self._retry)
         self.retry = QTimer(self)
@@ -71,7 +72,7 @@ class Camera(QObject):
         ws.binaryMessageReceived.connect(self._receive)
         ws.disconnected.connect(self._retry)
         ws.error.connect(self._retry)
-        self.watch.start(5000)
+        self.watch.start()
         ws.open(QUrl(self.address))
 
     def _disconnect(self):
@@ -96,6 +97,8 @@ class Camera(QObject):
     def _receive(self, payload):
         if not payload or self.socket is None:
             return
+        # Only a gap in incoming data should trigger the connection watchdog.
+        self.watch.start()
         self.sequence += 1
         stamp = (self.session, self.sequence, monotonic())
         if self.latest is not None:
@@ -118,9 +121,10 @@ class Camera(QObject):
                 self.status.emit(error)
             elif monotonic() - stamp[2] < STALE_SECONDS:
                 self.delay = 1
-                self.watch.start(5000)
                 self.status.emit("Live")
                 self.frame.emit(Observation(*stamp, count), image)
+            else:
+                self.status.emit("Processing delayed · frame too old to display")
         self._dispatch()
 
     def stop(self):
