@@ -7,6 +7,34 @@ from vision import annotate, detections
 
 
 class Visits(unittest.TestCase):
+    def test_slow_inference_keeps_one_visit_across_watchdog_ticks(self):
+        state = Presence()
+        for i in range(5):
+            received = i * 1.1
+            # The previous image expires while the next one is being processed.
+            state = advance(state, received + 1.0)
+            state = advance(state, received + 1.1, Observation(0, i, received, 1))
+            if i:
+                self.assertEqual((state.status, state.visit), ("Present", 1))
+
+    def test_slow_inference_can_confirm_absence(self):
+        state = Presence()
+        for i in range(4):
+            received = i * 1.1
+            state = advance(state, received + 1.1, Observation(0, i, received, 0))
+        self.assertEqual(state.status, "Absent")
+
+    def test_gap_in_either_images_or_results_breaks_continuity(self):
+        state = advance(Presence(), 1.25, Observation(0, 1, 0, 1))
+        # A fast second result must not bridge a two-second gap in images.
+        after_gap = advance(state, 2.1, Observation(0, 2, 2, 1))
+        self.assertEqual(after_gap.visit, 0)
+        # A stale result must not extend the deadline for the next result.
+        state = advance(state, 2.5, Observation(0, 2, .5, 1))
+        self.assertEqual(state.sequence, 1)
+        after_gap = advance(state, 3.25, Observation(0, 3, 1.75, 1))
+        self.assertEqual(after_gap.visit, 0)
+
     def test_one_frame_cannot_vote_twice(self):
         state = Presence()
         for i in range(100):
